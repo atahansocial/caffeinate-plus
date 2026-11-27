@@ -23,7 +23,9 @@ enum PowerSource: String {
 
 struct PowerRule: Equatable {
     var idle: SleepBehavior
+    var idleDuration: AwakeDuration = .indefinite
     var lidClosed: SleepBehavior
+    var lidDuration: AwakeDuration = .indefinite
 }
 
 enum AwakeDuration: Int, CaseIterable, Identifiable {
@@ -218,6 +220,7 @@ final class PowerManager: ObservableObject {
     @Published private(set) var isChangingLid = false
     @Published private(set) var isAwakeActive = false
     @Published private(set) var awakeEndDate: Date?
+    @Published private(set) var ruleEndDates: [String: Date] = [:]
     @Published private(set) var timerAction: TimerAction?
     @Published private(set) var timerEndDate: Date?
     @Published private(set) var launchAtLogin: Bool
@@ -264,6 +267,11 @@ final class PowerManager: ObservableObject {
             .autoconnect()
             .sink { [weak self] date in self?.tick(date) }
 
+        armRuleTimer(source: .adapter, kind: "idle", behavior: adapterRule.idle, duration: adapterRule.idleDuration)
+        armRuleTimer(source: .adapter, kind: "lid", behavior: adapterRule.lidClosed, duration: adapterRule.lidDuration)
+        armRuleTimer(source: .battery, kind: "idle", behavior: batteryRule.idle, duration: batteryRule.idleDuration)
+        armRuleTimer(source: .battery, kind: "lid", behavior: batteryRule.lidClosed, duration: batteryRule.lidDuration)
+
         reconcile()
 
         if !helperInstalled {
@@ -294,14 +302,60 @@ final class PowerManager: ObservableObject {
     }
 
     func setIdleRule(_ behavior: SleepBehavior, for source: PowerSource) {
-        if source == .adapter { adapterRule.idle = behavior } else { batteryRule.idle = behavior }
+        if source == .adapter {
+            adapterRule.idle = behavior
+            armRuleTimer(source: source, kind: "idle", behavior: behavior, duration: adapterRule.idleDuration)
+        } else {
+            batteryRule.idle = behavior
+            armRuleTimer(source: source, kind: "idle", behavior: behavior, duration: batteryRule.idleDuration)
+        }
+    }
+
+    func setIdleDuration(_ duration: AwakeDuration, for source: PowerSource) {
+        if source == .adapter {
+            adapterRule.idleDuration = duration
+            armRuleTimer(source: source, kind: "idle", behavior: adapterRule.idle, duration: duration)
+        } else {
+            batteryRule.idleDuration = duration
+            armRuleTimer(source: source, kind: "idle", behavior: batteryRule.idle, duration: duration)
+        }
     }
 
     func setLidRule(_ behavior: SleepBehavior, for source: PowerSource) {
         requireLidPermission(if: behavior == .stayAwake) { [weak self] in
             guard let self else { return }
-            if source == .adapter { self.adapterRule.lidClosed = behavior } else { self.batteryRule.lidClosed = behavior }
+            if source == .adapter {
+                self.adapterRule.lidClosed = behavior
+                self.armRuleTimer(source: source, kind: "lid", behavior: behavior, duration: self.adapterRule.lidDuration)
+            } else {
+                self.batteryRule.lidClosed = behavior
+                self.armRuleTimer(source: source, kind: "lid", behavior: behavior, duration: self.batteryRule.lidDuration)
+            }
         }
+    }
+
+    func setLidDuration(_ duration: AwakeDuration, for source: PowerSource) {
+        if source == .adapter {
+            adapterRule.lidDuration = duration
+            armRuleTimer(source: source, kind: "lid", behavior: adapterRule.lidClosed, duration: duration)
+        } else {
+            batteryRule.lidDuration = duration
+            armRuleTimer(source: source, kind: "lid", behavior: batteryRule.lidClosed, duration: duration)
+        }
+    }
+
+    private func armRuleTimer(source: PowerSource, kind: String, behavior: SleepBehavior, duration: AwakeDuration) {
+        let key = "\(source.rawValue).\(kind)"
+        if behavior == .stayAwake, let secs = duration.seconds {
+            ruleEndDates[key] = Date().addingTimeInterval(TimeInterval(secs))
+        } else {
+            ruleEndDates.removeValue(forKey: key)
+        }
+    }
+
+    func ruleRemaining(for source: PowerSource, kind: String) -> Int? {
+        guard let end = ruleEndDates["\(source.rawValue).\(kind)"] else { return nil }
+        return max(0, Int(end.timeIntervalSince(now).rounded(.up)))
     }
 
     func setAwakeIncludesLid(_ on: Bool) {
@@ -574,6 +628,26 @@ final class PowerManager: ObservableObject {
             setStatus("Keep Awake ended")
         }
 
+        for (key, end) in ruleEndDates where date >= end {
+            ruleEndDates.removeValue(forKey: key)
+            switch key {
+            case "ac.idle":
+                adapterRule.idle = .sleep
+                setStatus("Power Adapter idle stay-awake ended")
+            case "ac.lid":
+                adapterRule.lidClosed = .sleep
+                setStatus("Power Adapter lid stay-awake ended")
+            case "battery.idle":
+                batteryRule.idle = .sleep
+                setStatus("Battery idle stay-awake ended")
+            case "battery.lid":
+                batteryRule.lidClosed = .sleep
+                setStatus("Battery lid stay-awake ended")
+            default:
+                break
+            }
+        }
+
         // Power source / battery: cheap IOKit read every 3 s.
         if second % 3 == 0 {
             let power = SystemReader.power()
@@ -648,7 +722,11 @@ final class PowerManager: ObservableObject {
     var menuBarTitle: String? {
         guard showCountdownInMenuBar else { return nil }
         if timerAction != nil { return Format.clock(timerRemaining) }
-        return awakeRemaining.map(Format.clock)
+        if let rem = awakeRemaining { return Format.clock(rem) }
+        let activeSource: PowerSource = hasBattery ? source : .adapter
+        let soonest = [ruleRemaining(for: activeSource, kind: "idle"),
+                       ruleRemaining(for: activeSource, kind: "lid")].compactMap { $0 }.min()
+        return soonest.map(Format.clock)
     }
 
     private func setStatus(_ message: String, sticky: Bool = false) {
@@ -670,14 +748,26 @@ final class PowerManager: ObservableObject {
 
     private func save(_ rule: PowerRule, _ source: PowerSource) {
         defaults.set(rule.idle.rawValue, forKey: "rule.\(source.rawValue).idle")
+        defaults.set(rule.idleDuration.rawValue, forKey: "rule.\(source.rawValue).idleDuration")
         defaults.set(rule.lidClosed.rawValue, forKey: "rule.\(source.rawValue).lid")
+        defaults.set(rule.lidDuration.rawValue, forKey: "rule.\(source.rawValue).lidDuration")
     }
 
     private static func loadRule(_ source: PowerSource, defaults: UserDefaults) -> PowerRule {
         func value(_ key: String) -> SleepBehavior {
             SleepBehavior(rawValue: defaults.string(forKey: "rule.\(source.rawValue).\(key)") ?? "") ?? .sleep
         }
-        return PowerRule(idle: value("idle"), lidClosed: value("lid"))
+        func duration(_ key: String) -> AwakeDuration {
+            guard let raw = defaults.object(forKey: "rule.\(source.rawValue).\(key)") as? Int,
+                  let dur = AwakeDuration(rawValue: raw) else { return .indefinite }
+            return dur
+        }
+        return PowerRule(
+            idle: value("idle"),
+            idleDuration: duration("idleDuration"),
+            lidClosed: value("lid"),
+            lidDuration: duration("lidDuration")
+        )
     }
 }
 
@@ -732,6 +822,38 @@ struct RuleRow: View {
             .controlSize(.small)
             .frame(width: 108)
         }
+    }
+}
+
+/// "  ↳ For [· 1:59:58]   [2 Hours ▾]" — rule duration picker enabled when Stay Awake is selected.
+struct RuleDurationRow: View {
+    let enabled: Bool
+    let value: AwakeDuration
+    let remaining: Int?
+    let onChange: (AwakeDuration) -> Void
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Image(systemName: "arrow.turn.down.right")
+                .font(.system(size: 9, weight: .semibold))
+                .foregroundStyle(.tertiary)
+            Text(enabled && remaining != nil ? "For · \(Format.clock(remaining!))" : "For")
+                .font(.system(size: 11))
+                .foregroundStyle(.secondary)
+                .monospacedDigit()
+                .lineLimit(1)
+            Spacer(minLength: 4)
+            Picker("For", selection: Binding(get: { value }, set: onChange)) {
+                ForEach(AwakeDuration.allCases) { Text($0.title).tag($0) }
+            }
+            .labelsHidden()
+            .pickerStyle(.menu)
+            .controlSize(.small)
+            .frame(width: 108)
+        }
+        .padding(.leading, 10)
+        .disabled(!enabled)
+        .opacity(enabled ? 1.0 : 0.42)
     }
 }
 
@@ -914,7 +1036,17 @@ struct ContentView: View {
                     .opacity(isCurrent ? 1 : 0)
             }
             RuleRow(label: "When idle", value: rule.idle) { manager.setIdleRule($0, for: source) }
+            RuleDurationRow(
+                enabled: rule.idle == .stayAwake,
+                value: rule.idleDuration,
+                remaining: manager.ruleRemaining(for: source, kind: "idle")
+            ) { manager.setIdleDuration($0, for: source) }
             RuleRow(label: "When lid is closed", value: rule.lidClosed) { manager.setLidRule($0, for: source) }
+            RuleDurationRow(
+                enabled: rule.lidClosed == .stayAwake,
+                value: rule.lidDuration,
+                remaining: manager.ruleRemaining(for: source, kind: "lid")
+            ) { manager.setLidDuration($0, for: source) }
         }
     }
 
