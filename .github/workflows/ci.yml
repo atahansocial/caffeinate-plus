@@ -1,0 +1,28 @@
+name: CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Check build script syntax
+        run: zsh -n build.sh
+
+      - name: Compile Caffeinate+ binary
+        run: |
+          swiftc -O -parse-as-library \
+            CaffeinatePlusApp.swift \
+            -o /tmp/CaffeinatePlus
+
+      - name: Render app icon
+        run: |
+          swift make_icon.swift /tmp/AppIcon.iconset
+          iconutil -c icns /tmp/AppIcon.iconset -o /tmp/AppIcon.icns
