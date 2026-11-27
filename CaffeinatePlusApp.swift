@@ -861,9 +861,13 @@ struct RuleDurationRow: View {
 
 struct ContentView: View {
     @ObservedObject var manager: PowerManager
-    @Environment(\.openSettings) private var openSettings
+    @State private var showingSettings = false
 
     private let pickerWidth: CGFloat = 108
+
+    private var version: String {
+        Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "—"
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -871,10 +875,14 @@ struct ContentView: View {
             if !manager.helperInstalled {
                 permissionWarningCard
             }
-            keepAwakeCard
-            sectionLabel("Rules")
-            rulesCard
-            timerCard
+            if showingSettings {
+                settingsBody
+            } else {
+                keepAwakeCard
+                sectionLabel("Rules")
+                rulesCard
+                timerCard
+            }
             footer
         }
         .padding(12)
@@ -923,19 +931,33 @@ struct ContentView: View {
 
     private var header: some View {
         HStack {
-            Text("Caffeinate+")
-                .font(.system(size: 13, weight: .bold))
+            if showingSettings {
+                Button {
+                    showingSettings = false
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "chevron.left")
+                            .font(.system(size: 11, weight: .semibold))
+                        Text("Settings")
+                            .font(.system(size: 13, weight: .bold))
+                    }
+                }
+                .buttonStyle(.borderless)
+            } else {
+                Text("Caffeinate+")
+                    .font(.system(size: 13, weight: .bold))
+            }
             Spacer()
             Button {
-                NSApp.activate()
-                openSettings()
+                showingSettings.toggle()
             } label: {
-                Image(systemName: "gearshape")
+                Image(systemName: showingSettings ? "xmark.circle.fill" : "gearshape")
                     .font(.system(size: 13))
+                    .foregroundStyle(showingSettings ? .secondary : .primary)
             }
             .buttonStyle(.borderless)
             .keyboardShortcut(",")
-            .help("Settings")
+            .help(showingSettings ? "Back" : "Settings")
         }
         .padding(.horizontal, 4)
     }
@@ -982,6 +1004,28 @@ struct ContentView: View {
                 .pickerStyle(.menu)
                 .controlSize(.small)
                 .frame(width: pickerWidth)
+            }
+            Divider()
+            HStack {
+                Text("Allow display sleep")
+                    .font(.system(size: 12))
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Toggle("Allow display sleep", isOn: $manager.allowDisplaySleep)
+                    .labelsHidden()
+                    .toggleStyle(.switch)
+                    .controlSize(.mini)
+            }
+            HStack {
+                Text("Stay awake with lid closed")
+                    .font(.system(size: 12))
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Toggle("Stay awake with lid closed",
+                       isOn: Binding(get: { manager.awakeIncludesLid }, set: { manager.setAwakeIncludesLid($0) }))
+                    .labelsHidden()
+                    .toggleStyle(.switch)
+                    .controlSize(.mini)
             }
         }
     }
@@ -1096,6 +1140,125 @@ struct ContentView: View {
         return "\(action.title) at \(Format.time(end)) · \(Format.clock(manager.timerRemaining))"
     }
 
+    // MARK: Inline Settings & About
+
+    private var settingsBody: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Card {
+                HStack {
+                    Text("Open at login")
+                        .font(.system(size: 12))
+                    Spacer()
+                    Toggle("Open at login", isOn: Binding(get: { manager.launchAtLogin }, set: { manager.setLaunchAtLogin($0) }))
+                        .labelsHidden()
+                        .toggleStyle(.switch)
+                        .controlSize(.mini)
+                }
+                Divider()
+                HStack {
+                    Text("Show countdown in menu bar")
+                        .font(.system(size: 12))
+                    Spacer()
+                    Toggle("Show countdown in menu bar", isOn: $manager.showCountdownInMenuBar)
+                        .labelsHidden()
+                        .toggleStyle(.switch)
+                        .controlSize(.mini)
+                }
+            }
+
+            if manager.hasBattery {
+                Card {
+                    HStack {
+                        Text("Sleep when battery is low")
+                            .font(.system(size: 12))
+                        Spacer()
+                        Toggle("Sleep when battery is low", isOn: $manager.lowBatteryGuard)
+                            .labelsHidden()
+                            .toggleStyle(.switch)
+                            .controlSize(.mini)
+                    }
+                    HStack(spacing: 6) {
+                        Text("Battery level")
+                            .font(.system(size: 12))
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Picker("Battery level", selection: $manager.lowBatteryThreshold) {
+                            ForEach([10, 20, 30, 50], id: \.self) { Text("\($0)%").tag($0) }
+                        }
+                        .labelsHidden()
+                        .pickerStyle(.menu)
+                        .controlSize(.small)
+                        .frame(width: pickerWidth)
+                        .disabled(!manager.lowBatteryGuard)
+                    }
+                }
+            }
+
+            Card {
+                HStack(spacing: 8) {
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text("Full power access")
+                            .font(.system(size: 12, weight: .semibold))
+                        Text(manager.helperInstalled ? "Granted (passwordless)" : "Not granted")
+                            .font(.system(size: 10))
+                            .foregroundStyle(manager.helperInstalled ? Color.secondary : Color.orange)
+                    }
+                    Spacer()
+                    Button(manager.helperInstalled ? "Remove" : "Grant…") {
+                        manager.helperInstalled ? manager.removeHelper() : manager.installHelper()
+                    }
+                    .controlSize(.small)
+                }
+                Divider()
+                Button {
+                    NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.Battery-Settings.extension")!)
+                } label: {
+                    HStack {
+                        Text("macOS Battery Settings…")
+                            .font(.system(size: 12))
+                        Spacer()
+                        Image(systemName: "arrow.up.forward.square")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .buttonStyle(.plain)
+            }
+
+            Card {
+                HStack {
+                    Text("Caffeinate+")
+                        .font(.system(size: 12, weight: .semibold))
+                    Spacer()
+                    Text("v\(version)")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                        .monospacedDigit()
+                }
+                Text("Open-source macOS power & sleep utility")
+                    .font(.system(size: 10))
+                    .foregroundStyle(.secondary)
+                Divider()
+                Button {
+                    NSWorkspace.shared.open(URL(string: "https://github.com/atahansocial/caffeinate-plus")!)
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "link")
+                            .font(.system(size: 11))
+                        Text("github.com/atahansocial/caffeinate-plus")
+                            .font(.system(size: 11))
+                        Spacer()
+                        Image(systemName: "arrow.up.forward.square")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                    }
+                    .foregroundStyle(Color.accentColor)
+                }
+                .buttonStyle(.plain)
+            }
+        }
+    }
+
     // MARK: Footer
 
     private var footer: some View {
@@ -1119,80 +1282,6 @@ struct ContentView: View {
     }
 }
 
-// MARK: - Settings window
-
-struct SettingsView: View {
-    @ObservedObject var manager: PowerManager
-
-    private var version: String {
-        Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "—"
-    }
-
-    var body: some View {
-        Form {
-            Section("General") {
-                Toggle("Open at login", isOn: Binding(get: { manager.launchAtLogin }, set: { manager.setLaunchAtLogin($0) }))
-                Toggle("Show countdown in menu bar", isOn: $manager.showCountdownInMenuBar)
-            }
-
-            Section("Keep Awake") {
-                Picker("Default duration", selection: $manager.awakeDuration) {
-                    ForEach(AwakeDuration.allCases) { Text($0.title).tag($0) }
-                }
-                Toggle("Allow display to sleep", isOn: $manager.allowDisplaySleep)
-                Toggle("Also stay awake with lid closed",
-                       isOn: Binding(get: { manager.awakeIncludesLid }, set: { manager.setAwakeIncludesLid($0) }))
-            }
-
-            if manager.hasBattery {
-                Section {
-                    Toggle("Sleep normally when battery is low", isOn: $manager.lowBatteryGuard)
-                    Picker("Battery level", selection: $manager.lowBatteryThreshold) {
-                        ForEach([10, 20, 30, 50], id: \.self) { Text("\($0)%").tag($0) }
-                    }
-                    .disabled(!manager.lowBatteryGuard)
-                } header: {
-                    Text("Battery")
-                } footer: {
-                    Text("Overrides Keep Awake and all rules while on battery at or below this level.")
-                        .foregroundStyle(.secondary)
-                }
-            }
-
-            Section {
-                LabeledContent("Full power access") {
-                    HStack(spacing: 8) {
-                        Text(manager.helperInstalled ? "Granted" : "Not granted")
-                            .foregroundStyle(manager.helperInstalled ? Color.secondary : Color.orange)
-                        Button(manager.helperInstalled ? "Remove" : "Grant…") {
-                            manager.helperInstalled ? manager.removeHelper() : manager.installHelper()
-                        }
-                    }
-                }
-            } header: {
-                Text("Permissions")
-            } footer: {
-                Text("One-time administrator permission lets Caffeinate+ manage lid-closed sleep and scheduled Sleep / Restart / Shut Down without asking for your password again. Quitting always restores normal sleep.")
-                    .foregroundStyle(.secondary)
-            }
-
-            Section {
-                HStack {
-                    Button("Battery Settings…") {
-                        NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.Battery-Settings.extension")!)
-                    }
-                    Spacer()
-                    Text("Caffeinate+ \(version)")
-                        .foregroundStyle(.secondary)
-                }
-            }
-        }
-        .formStyle(.grouped)
-        .frame(width: 460)
-        .fixedSize(horizontal: false, vertical: true)
-    }
-}
-
 // MARK: - App
 
 @main
@@ -1209,9 +1298,5 @@ struct CaffeinatePlusApp: App {
             }
         }
         .menuBarExtraStyle(.window)
-
-        Settings {
-            SettingsView(manager: manager)
-        }
     }
 }
