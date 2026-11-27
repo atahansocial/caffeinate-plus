@@ -11,7 +11,15 @@ import UserNotifications
 enum SleepBehavior: String, CaseIterable, Identifiable {
     case sleep, stayAwake
     var id: Self { self }
-    var title: String { self == .sleep ? "Sleep" : "Stay Awake" }
+    /// "Allow Sleep" makes clear the rule doesn't force sleep — it just doesn't prevent it.
+    var title: String { self == .sleep ? "Allow Sleep" : "Stay Awake" }
+}
+
+/// What will actually happen right now, and which setting decided it.
+struct SleepOutcome: Equatable {
+    var staysAwake: Bool
+    var reason: String
+    var detail: String?
 }
 
 enum PowerSource: String {
@@ -299,6 +307,38 @@ final class PowerManager: ObservableObject {
 
     var wantsLidAwake: Bool {
         !batteryGuardActive && (activeRule.lidClosed == .stayAwake || (isAwakeActive && awakeIncludesLid))
+    }
+
+    // MARK: Effective outcome (precedence: low battery → Keep Awake → rule for current power source)
+
+    private var activeSource: PowerSource { hasBattery ? source : .adapter }
+
+    var idleOutcome: SleepOutcome {
+        if batteryGuardActive {
+            return SleepOutcome(staysAwake: false, reason: "low battery (≤ \(lowBatteryThreshold)%)", detail: nil)
+        }
+        if isAwakeActive {
+            return SleepOutcome(staysAwake: true, reason: "Keep Awake", detail: awakeRemaining.map(Format.clock))
+        }
+        let awake = activeRule.idle == .stayAwake
+        return SleepOutcome(staysAwake: awake, reason: "\(activeSource.title) rule",
+                            detail: awake ? ruleRemaining(for: activeSource, kind: "idle").map(Format.clock) : nil)
+    }
+
+    var lidOutcome: SleepOutcome {
+        if batteryGuardActive {
+            return SleepOutcome(staysAwake: false, reason: "low battery (≤ \(lowBatteryThreshold)%)", detail: nil)
+        }
+        let viaKeepAwake = isAwakeActive && awakeIncludesLid
+        let viaRule = activeRule.lidClosed == .stayAwake
+        if (viaKeepAwake || viaRule) && !helperInstalled {
+            return SleepOutcome(staysAwake: false, reason: "missing permission", detail: nil)
+        }
+        if viaKeepAwake {
+            return SleepOutcome(staysAwake: true, reason: "Keep Awake", detail: awakeRemaining.map(Format.clock))
+        }
+        return SleepOutcome(staysAwake: viaRule, reason: "\(activeSource.title) rule",
+                            detail: viaRule ? ruleRemaining(for: activeSource, kind: "lid").map(Format.clock) : nil)
     }
 
     func setIdleRule(_ behavior: SleepBehavior, for source: PowerSource) {
@@ -878,8 +918,9 @@ struct ContentView: View {
             if showingSettings {
                 settingsBody
             } else {
+                rightNowCard
                 keepAwakeCard
-                sectionLabel("Rules")
+                sectionLabel("Rules", hint: "Used when Keep Awake is off")
                 rulesCard
                 timerCard
             }
@@ -919,12 +960,64 @@ struct ContentView: View {
         )
     }
 
-    private func sectionLabel(_ text: String) -> some View {
-        Text(text)
-            .font(.system(size: 11, weight: .semibold))
-            .foregroundStyle(.secondary)
-            .padding(.leading, 4)
-            .padding(.bottom, -4)
+    private func sectionLabel(_ text: String, hint: String? = nil) -> some View {
+        HStack(spacing: 6) {
+            Text(text)
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(.secondary)
+            if let hint {
+                Text(hint)
+                    .font(.system(size: 10))
+                    .foregroundStyle(.tertiary)
+            }
+        }
+        .padding(.leading, 4)
+        .padding(.bottom, -4)
+    }
+
+    // MARK: Right Now
+
+    private var rightNowCard: some View {
+        Card {
+            HStack(spacing: 6) {
+                Text("Right Now")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Label("On \(manager.hasBattery ? manager.source.title : PowerSource.adapter.title)",
+                      systemImage: manager.hasBattery ? manager.source.icon : PowerSource.adapter.icon)
+                    .font(.system(size: 10))
+                    .foregroundStyle(.secondary)
+            }
+            outcomeRow(icon: "moon.zzz", label: "When idle", outcome: manager.idleOutcome)
+            outcomeRow(icon: "laptopcomputer", label: "Lid closed", outcome: manager.lidOutcome)
+        }
+    }
+
+    private func outcomeRow(icon: String, label: String, outcome: SleepOutcome) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: icon)
+                .font(.system(size: 11))
+                .foregroundStyle(.secondary)
+                .frame(width: 16)
+            VStack(alignment: .leading, spacing: 0) {
+                Text(label)
+                    .font(.system(size: 12))
+                Text("by " + outcome.reason + (outcome.detail.map { " · \($0)" } ?? ""))
+                    .font(.system(size: 10))
+                    .foregroundStyle(.secondary)
+                    .monospacedDigit()
+                    .lineLimit(1)
+            }
+            Spacer(minLength: 6)
+            Text(outcome.staysAwake ? "Stays Awake" : "Sleeps")
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(outcome.staysAwake ? Color.green : Color.primary)
+                .padding(.horizontal, 7)
+                .padding(.vertical, 2)
+                .background(Capsule().fill(outcome.staysAwake ? Color.green.opacity(0.16) : Color.primary.opacity(0.08)))
+                .frame(width: 84, alignment: .trailing)
+        }
     }
 
     // MARK: Header
@@ -1017,7 +1110,7 @@ struct ContentView: View {
                     .controlSize(.mini)
             }
             HStack {
-                Text("Stay awake with lid closed")
+                Text("Also when lid is closed")
                     .font(.system(size: 12))
                     .foregroundStyle(.secondary)
                 Spacer()
@@ -1080,17 +1173,21 @@ struct ContentView: View {
                     .opacity(isCurrent ? 1 : 0)
             }
             RuleRow(label: "When idle", value: rule.idle) { manager.setIdleRule($0, for: source) }
-            RuleDurationRow(
-                enabled: rule.idle == .stayAwake,
-                value: rule.idleDuration,
-                remaining: manager.ruleRemaining(for: source, kind: "idle")
-            ) { manager.setIdleDuration($0, for: source) }
+            if rule.idle == .stayAwake {
+                RuleDurationRow(
+                    enabled: true,
+                    value: rule.idleDuration,
+                    remaining: manager.ruleRemaining(for: source, kind: "idle")
+                ) { manager.setIdleDuration($0, for: source) }
+            }
             RuleRow(label: "When lid is closed", value: rule.lidClosed) { manager.setLidRule($0, for: source) }
-            RuleDurationRow(
-                enabled: rule.lidClosed == .stayAwake,
-                value: rule.lidDuration,
-                remaining: manager.ruleRemaining(for: source, kind: "lid")
-            ) { manager.setLidDuration($0, for: source) }
+            if rule.lidClosed == .stayAwake {
+                RuleDurationRow(
+                    enabled: true,
+                    value: rule.lidDuration,
+                    remaining: manager.ruleRemaining(for: source, kind: "lid")
+                ) { manager.setLidDuration($0, for: source) }
+            }
         }
     }
 
@@ -1266,7 +1363,7 @@ struct ContentView: View {
             Circle()
                 .fill(!manager.helperInstalled ? Color.orange : (manager.isKeepingAwake ? Color.green : Color.secondary.opacity(0.5)))
                 .frame(width: 6, height: 6)
-            Text(manager.statusMessage ?? manager.summary)
+            Text(manager.statusMessage ?? (manager.helperInstalled ? "Caffeinate+ \(version)" : manager.summary))
                 .font(.system(size: 11))
                 .foregroundStyle(.secondary)
                 .lineLimit(1)
