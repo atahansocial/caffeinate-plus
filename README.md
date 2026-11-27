@@ -3,6 +3,10 @@
 
 <div align="center">
 
+<img src="assets/banner-dark.png" alt="Caffeinate+ Banner" width="100%" />
+
+<br/><br/>
+
 # Caffeinate+
 
 [![CI](https://github.com/atahansocial/caffeinate-plus/actions/workflows/ci.yml/badge.svg)](https://github.com/atahansocial/caffeinate-plus/actions/workflows/ci.yml)
@@ -67,6 +71,9 @@ CaffeinatePlusApp.swift
 
 ```text
 caffeinate-plus/
+├── assets/
+│   ├── banner-dark.png        # 1280x640 README banner (dark-mode UI)
+│   └── screenshot-dark.png    # 2x Retina dark-mode popover screenshot
 ├── CaffeinatePlusApp.swift    # Complete SwiftUI app, IOKit readers, PowerManager & UI views
 ├── Info.plist                 # Bundle metadata (LSUIElement=true, macOS 14.0+, AppleEvents usage)
 ├── build.sh                   # Compiles binary, renders AppIcon.icns, signs & installs to /Applications
