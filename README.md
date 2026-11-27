@@ -26,8 +26,9 @@
 - **Per-Power-Source Sleep & Lid Rules**
   - Configure independent **Idle** and **Lid Closed** behaviors (`Sleep` vs. `Stay Awake`) separately for **On Power Adapter** and **On Battery**.
   - Continuously reconciles active `IOKit` assertions and `pmset` sleep state as power source changes.
-- **Lid-Closed Mode (`pmset -a disablesleep`) & Safe Auto-Restore**
-  - Uses an optional passwordless helper (or one-time admin prompt) only when lid-closed stay-awake is active, and automatically restores normal system sleep (`disablesleep 0`) on quit (`restoreOnQuit` / `restoreSystemSleep`).
+- **One-Time Full Power Permission & Persistent Warning**
+  - Prompts once on launch (or anytime via the top warning banner / Settings) to install a scoped `/etc/sudoers.d/caffeinate-plus` rule for `pmset` (`disablesleep`, `sleepnow`) and `shutdown` (`-h`, `-r`).
+  - Displays a persistent warning indicator in both the menu bar icon and popover until full permission is granted; once granted, Caffeinate+ never prompts for a password again and restores normal sleep (`disablesleep 0`) on quit.
 - **Countdown Timer (`Sleep` / `Restart` / `Shut Down`)**
   - Schedule Sleep, Restart, or Shut Down with quick presets or custom minutes, displaying a live countdown in the menu bar and sending a `UserNotifications` alert prior to execution.
 - **Native Launch at Login & Zero-Dependency Build**
@@ -41,9 +42,9 @@
 |---|---|---|---|
 | Power source & battery level | `IOKit.ps` (`IOPSCopyPowerSourcesInfo`) | No | Read-only local telemetry |
 | Keep Awake assertions | `IOKit.pwr_mgt` (`IOPMAssertionCreateWithName`) | No | Released automatically on timer end or app quit |
-| Lid-closed stay-awake | `pmset -a disablesleep` (1 / 0) | Yes (or optional helper) | Restored automatically to `0` on quit |
-| Sleep timer action | `/usr/bin/pmset sleepnow` | No | Executes when countdown reaches zero |
-| Restart / Shut Down timer | `System Events` via AppleEvents | No (macOS prompt once) | Controlled via `NSAppleEventsUsageDescription` |
+| Lid-closed & full power helper | `/etc/sudoers.d/caffeinate-plus` (`pmset` + `shutdown`) | Once on grant | Never prompts again; removable anytime in Settings |
+| Sleep timer action | `sudo -n /usr/bin/pmset sleepnow` (or `pmset sleepnow`) | No (uses helper if granted) | Executes when countdown reaches zero |
+| Restart / Shut Down timer | `sudo -n /sbin/shutdown -r/-h now` (or `System Events` fallback) | No (uses helper if granted) | Passwordless when full permission is granted |
 | Launch at Login | `ServiceManagement` (`SMAppService`) | No | Standard macOS Login Items integration |
 
 ---

@@ -265,6 +265,12 @@ final class PowerManager: ObservableObject {
             .sink { [weak self] date in self?.tick(date) }
 
         reconcile()
+
+        if !helperInstalled {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
+                self?.promptFullPermissionOnLaunch()
+            }
+        }
     }
 
     // MARK: Rules
@@ -349,17 +355,34 @@ final class PowerManager: ObservableObject {
 
     // MARK: Lid permission (sudoers helper)
 
+    func promptFullPermissionOnLaunch() {
+        guard !helperInstalled else { return }
+        NSApp.activate()
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "Grant Full Power Permission"
+        alert.informativeText = """
+        Caffeinate+ needs one-time administrator permission to control lid-closed sleep and scheduled Sleep / Restart / Shut Down without asking for your password again.
+
+        You can remove this permission anytime in Settings.
+        """
+        alert.addButton(withTitle: "Grant Full Access…")
+        alert.addButton(withTitle: "Not Now")
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        installHelper()
+    }
+
     private func requireLidPermission(if needed: Bool, then action: @escaping @MainActor () -> Void) {
         guard needed, !helperInstalled else { action(); return }
         NSApp.activate()
         let alert = NSAlert()
-        alert.messageText = "Allow Lid Control?"
+        alert.messageText = "Grant Full Power Permission?"
         alert.informativeText = """
-        To keep your Mac awake with the lid closed, Caffeinate+ needs to change a system sleep setting.
+        To keep your Mac awake with the lid closed and run scheduled power actions without repeated prompts, Caffeinate+ needs one-time administrator permission.
 
-        Enter your administrator password once, and Caffeinate+ can switch it automatically when you plug in or unplug. You can remove this permission anytime in Settings.
+        You can remove this permission anytime in Settings.
         """
-        alert.addButton(withTitle: "Allow…")
+        alert.addButton(withTitle: "Grant…")
         alert.addButton(withTitle: "Cancel")
         guard alert.runModal() == .alertFirstButtonReturn else { return }
         installHelper { ok in if ok { action() } }
@@ -367,7 +390,7 @@ final class PowerManager: ObservableObject {
 
     func installHelper(completion: (@MainActor (Bool) -> Void)? = nil) {
         let user = NSUserName()
-        let rule = "\(user) ALL=(root) NOPASSWD: /usr/bin/pmset -a disablesleep 0, /usr/bin/pmset -a disablesleep 1\n"
+        let rule = "\(user) ALL=(root) NOPASSWD: /usr/bin/pmset -a disablesleep 0, /usr/bin/pmset -a disablesleep 1, /usr/bin/pmset sleepnow, /sbin/shutdown -h now, /sbin/shutdown -r now\n"
         let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("caffeinate-plus.sudoers")
         do { try rule.write(to: tmp, atomically: true, encoding: .utf8) } catch {
             setStatus("Couldn't prepare permission file"); completion?(false); return
@@ -379,9 +402,9 @@ final class PowerManager: ObservableObject {
             await MainActor.run {
                 self.helperInstalled = FileManager.default.fileExists(atPath: Self.helperPath)
                 if self.helperInstalled {
-                    self.setStatus("Lid control allowed")
+                    self.setStatus("Full power permission granted")
                 } else {
-                    self.setStatus(result.error.contains("-128") ? "Cancelled" : "Couldn't allow lid control")
+                    self.setStatus(result.error.contains("-128") ? "Cancelled" : "Couldn't grant full permission")
                 }
                 completion?(self.helperInstalled)
                 self.reconcile()
@@ -401,15 +424,17 @@ final class PowerManager: ObservableObject {
                 self.sleepDisabled = disabled
                 self.setStatus(self.helperInstalled
                                ? (result.error.contains("-128") ? "Cancelled" : "Couldn't remove permission")
-                               : "Lid control permission removed")
+                               : "Full power permission removed")
             }
         }
     }
 
-    /// For when sleep was disabled outside Caffeinate+ and no helper is installed.
+    /// For when sleep was disabled outside Caffeinate+ or restoring normal sleep.
     func restoreSystemSleep() {
-        Task.detached {
-            let result = Shell.admin("/usr/bin/pmset -a disablesleep 0")
+        Task.detached { [helperInstalled] in
+            let result = helperInstalled
+                ? Shell.capture("/usr/bin/sudo", ["-n", "/usr/bin/pmset", "-a", "disablesleep", "0"])
+                : Shell.admin("/usr/bin/pmset -a disablesleep 0")
             let disabled = SystemReader.sleepDisabled()
             await MainActor.run {
                 self.sleepDisabled = disabled
@@ -482,12 +507,32 @@ final class PowerManager: ObservableObject {
         switch action {
         case .sleep:
             if sleepDisabled && helperInstalled {
-                applyLid(false) { Shell.run("/usr/bin/pmset", ["sleepnow"]) }
+                applyLid(false) {
+                    Shell.run("/usr/bin/sudo", ["-n", "/usr/bin/pmset", "sleepnow"])
+                }
+            } else if helperInstalled {
+                Shell.run("/usr/bin/sudo", ["-n", "/usr/bin/pmset", "sleepnow"])
             } else {
                 Shell.run("/usr/bin/pmset", ["sleepnow"])
             }
-        case .restart: runSystemEvents("restart")
-        case .shutdown: runSystemEvents("shut down")
+        case .restart:
+            if helperInstalled {
+                Task.detached {
+                    let r = Shell.capture("/usr/bin/sudo", ["-n", "/sbin/shutdown", "-r", "now"])
+                    if r.status != 0 { await MainActor.run { self.runSystemEvents("restart") } }
+                }
+            } else {
+                runSystemEvents("restart")
+            }
+        case .shutdown:
+            if helperInstalled {
+                Task.detached {
+                    let r = Shell.capture("/usr/bin/sudo", ["-n", "/sbin/shutdown", "-h", "now"])
+                    if r.status != 0 { await MainActor.run { self.runSystemEvents("shut down") } }
+                }
+            } else {
+                runSystemEvents("shut down")
+            }
         }
     }
 
@@ -560,6 +605,12 @@ final class PowerManager: ObservableObject {
             setStatus("\(action.title) skipped — your Mac was asleep")
         }
         reconcile()
+
+        if !helperInstalled {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
+                self?.promptFullPermissionOnLaunch()
+            }
+        }
     }
 
     // MARK: Launch at login
@@ -576,6 +627,7 @@ final class PowerManager: ObservableObject {
     // MARK: Status
 
     var summary: String {
+        if !helperInstalled { return "Full permission required — click Grant above" }
         if batteryGuardActive { return "Battery low — sleeping normally" }
         switch (wantsIdleAwake, wantsLidAwake) {
         case (true, true): return "Staying awake, even with the lid closed"
@@ -588,6 +640,7 @@ final class PowerManager: ObservableObject {
     var isKeepingAwake: Bool { wantsIdleAwake || wantsLidAwake }
 
     var menuBarIcon: String {
+        if !helperInstalled { return "exclamationmark.triangle.fill" }
         if timerAction != nil { return "timer" }
         return isKeepingAwake ? "cup.and.saucer.fill" : "cup.and.saucer"
     }
@@ -693,6 +746,9 @@ struct ContentView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             header
+            if !manager.helperInstalled {
+                permissionWarningCard
+            }
             keepAwakeCard
             sectionLabel("Rules")
             rulesCard
@@ -701,6 +757,36 @@ struct ContentView: View {
         }
         .padding(12)
         .frame(width: 310)
+    }
+
+    private var permissionWarningCard: some View {
+        HStack(spacing: 10) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(.system(size: 15))
+                .foregroundStyle(.orange)
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Full Permission Required")
+                    .font(.system(size: 12, weight: .semibold))
+                Text("Grant one-time access so Caffeinate+ never asks for your password again.")
+                    .font(.system(size: 10))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer(minLength: 4)
+            Button("Grant…") { manager.installHelper() }
+                .controlSize(.small)
+                .buttonStyle(.borderedProminent)
+                .tint(.orange)
+        }
+        .padding(10)
+        .background(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .fill(Color.orange.opacity(0.12))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .strokeBorder(Color.orange.opacity(0.45), lineWidth: 1)
+                )
+        )
     }
 
     private func sectionLabel(_ text: String) -> some View {
@@ -883,7 +969,7 @@ struct ContentView: View {
     private var footer: some View {
         HStack(spacing: 6) {
             Circle()
-                .fill(manager.isKeepingAwake ? Color.green : Color.secondary.opacity(0.5))
+                .fill(!manager.helperInstalled ? Color.orange : (manager.isKeepingAwake ? Color.green : Color.secondary.opacity(0.5)))
                 .frame(width: 6, height: 6)
             Text(manager.statusMessage ?? manager.summary)
                 .font(.system(size: 11))
@@ -942,11 +1028,11 @@ struct SettingsView: View {
             }
 
             Section {
-                LabeledContent("Lid control") {
+                LabeledContent("Full power access") {
                     HStack(spacing: 8) {
-                        Text(manager.helperInstalled ? "Allowed" : "Not allowed")
-                            .foregroundStyle(.secondary)
-                        Button(manager.helperInstalled ? "Remove" : "Allow…") {
+                        Text(manager.helperInstalled ? "Granted" : "Not granted")
+                            .foregroundStyle(manager.helperInstalled ? Color.secondary : Color.orange)
+                        Button(manager.helperInstalled ? "Remove" : "Grant…") {
                             manager.helperInstalled ? manager.removeHelper() : manager.installHelper()
                         }
                     }
@@ -954,7 +1040,7 @@ struct SettingsView: View {
             } header: {
                 Text("Permissions")
             } footer: {
-                Text("Needed to stay awake with the lid closed. Lets Caffeinate+ turn system sleep on and off without asking for your password each time. Rules only apply while Caffeinate+ is running — quitting restores normal sleep.")
+                Text("One-time administrator permission lets Caffeinate+ manage lid-closed sleep and scheduled Sleep / Restart / Shut Down without asking for your password again. Quitting always restores normal sleep.")
                     .foregroundStyle(.secondary)
             }
 
